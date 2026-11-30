@@ -7,6 +7,7 @@ while keeping `model.NNUE` as a plain `torch.nn.Module`.
 from __future__ import annotations
 
 import os
+from collections import deque
 from collections.abc import Iterable
 from typing import Any
 
@@ -421,6 +422,7 @@ class SimpleTrainer:
 
         total_val_loss = None
         num_val_batches = 0
+        in_flight = deque()
 
         with torch.no_grad():
             for batch_idx, batch in enumerate(val_loader):
@@ -446,6 +448,13 @@ class SimpleTrainer:
                 self._call_callbacks(
                     "on_validation_batch_end", self, batch, batch_idx, outputs
                 )
+
+                if self.device.type == "cuda":
+                    done = torch.cuda.Event()
+                    done.record(torch.cuda.current_stream(self.device))
+                    in_flight.append(done)
+                    if len(in_flight) > 2:
+                        in_flight.popleft().synchronize()
 
         if total_val_loss is None or num_val_batches == 0:
             mean_val_loss = float("nan")
