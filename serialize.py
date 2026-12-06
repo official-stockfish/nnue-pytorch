@@ -31,7 +31,8 @@ class SerializeConfig:
     Only works when serializing into a .nnue file."""
 
     compression: str | None = None
-    """Deprecated option. Uncompressed format is always used."""
+    """Compression method to use for FT weights and biases.
+    Either 'none' (default) or 'huffman'. Only allowed when saving to .nnue."""
 
     ft_compression: str | None = None
     """Deprecated alias for compression."""
@@ -93,7 +94,8 @@ class EstimateConfig:
 
 def main():
     # --estimate-size: dry-run the NNUEWriter with a CountingExporter to print
-    # the expected .nnue size from the model config alone (no source/target)
+    # the expected (uncompressed) .nnue size from the model config alone
+    # (no source/target)
     if "--estimate-size" in sys.argv:
         sys.argv.remove("--estimate-size")
         args = tyro.cli(EstimateConfig)
@@ -113,14 +115,16 @@ def main():
     nnue_config = args.nnue_config
     feature_name = nnue_config.features
 
-    comp = serialize_config.compression or serialize_config.ft_compression
-    if comp is not None and comp.lower() != "none":
+    compression = (
+        serialize_config.compression or serialize_config.ft_compression or "none"
+    ).lower()
+    if compression not in ("none", "huffman"):
         warnings.warn(
-            f"The compression flag ('{comp}') is currently inactive. "
-            "Networks are serialized in uncompressed format matching Stockfish master.",
+            f"Unsupported compression '{compression}'. Using uncompressed output.",
             UserWarning,
             stacklevel=2,
         )
+        compression = "none"
 
     print(f"Converting {args.source} to {args.target}")
 
@@ -211,20 +215,23 @@ def main():
         os.makedirs(out_dir, exist_ok=True)
 
         writer = M.NNUEWriter(
-            nnue.model, model_description, verbose=serialize_config.histogram
+            nnue.model,
+            model_description,
+            verbose=serialize_config.histogram,
+            compression=compression,
         )
         buf = writer.buf
 
-        # verify the counting exporter agrees with the actual serialized size
-        counting = CountingExporter()
-        M.NNUEWriter(nnue.model, model_description, verbose=False, exporter=counting)
-        assert len(buf) == counting.size, (
-            f"Serialized size ({len(buf):,}) does not match the estimate "
-            f"({counting.size:,}); the writer and CountingExporter have diverged."
-        )
-        print(
-            f"Serialized .nnue size: {len(buf):,} bytes (estimated {counting.size:,})"
-        )
+        size_message = f"Serialized .nnue size: {len(buf):,} bytes"
+        if compression == "none":
+            counting = CountingExporter()
+            M.NNUEWriter(nnue.model, model_description, exporter=counting)
+            assert len(buf) == counting.size, (
+                f"Serialized size ({len(buf):,}) does not match the estimate "
+                f"({counting.size:,}); the writer and CountingExporter have diverged."
+            )
+            size_message += f" (estimated {counting.size:,})"
+        print(size_message)
 
         if serialize_config.out_sha:
             sha = hashlib.sha256(buf).hexdigest()
