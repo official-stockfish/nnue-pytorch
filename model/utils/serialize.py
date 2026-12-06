@@ -3,7 +3,7 @@ import struct
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import reduce
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -13,6 +13,7 @@ from torch import nn
 from ..config import ModelConfig
 from ..model import NNUEModel
 from ..modules.stack_table import table_to_str
+from .huffman import HUFFMAN_MAGIC, encode_huffman, read_huffman
 
 
 def ascii_hist(name, x, bins=7):
@@ -66,7 +67,7 @@ def get_histogram_callback(hist_title: str, verbose: bool):
 
 
 # hardcoded for now
-VERSION = 0x6A448AFA
+VERSION = 0x4ED1BEF8
 
 STACK_TABLE_HASH = 0x5A7AB1E5
 DEFAULT_DESCRIPTION = "Network trained with the https://github.com/official-stockfish/nnue-pytorch trainer."
@@ -103,6 +104,7 @@ class NNUEWriter:
         description: str | None = None,
         verbose: bool = False,
         exporter: BufferExporter | CountingExporter | None = None,
+        compression: Literal["none", "huffman"] = "none",
     ):
         if description is None:
             description = DEFAULT_DESCRIPTION
@@ -130,7 +132,7 @@ class NNUEWriter:
 
         # 2. Payload (Feature Transformer + Layer Stacks)
         self.int32(model.feature_hash ^ (model.L1 * 2))  # Feature transformer hash
-        self.write_feature_transformer(model)
+        self.write_feature_transformer(model, compression == "huffman")
         for bucket, (l1, l2, output) in enumerate(
             layer_stacks.get_coalesced_layer_stacks()
         ):
@@ -180,11 +182,17 @@ class NNUEWriter:
         self.int32(len(encoded_description))  # Network definition
         self.exporter.extend(encoded_description)
 
-    def write_tensor(self, arr: torch.Tensor) -> None:
+    def write_tensor(self, arr: torch.Tensor, huffman: bool = False) -> None:
         arr = arr.detach().flatten().cpu().numpy()
-        self.exporter.extend(arr.tobytes())
+        if huffman:
+            for chunk in encode_huffman(arr):
+                self.exporter.extend(chunk)
+        else:
+            self.exporter.extend(arr.tobytes())
 
-    def write_feature_transformer(self, model: NNUEModel) -> None:
+    def write_feature_transformer(
+        self, model: NNUEModel, huffman: bool = False
+    ) -> None:
         layer = model.input
 
         bias = layer.bias.data[: model.L1]
@@ -197,7 +205,7 @@ class NNUEWriter:
             bias, get_histogram_callback("", self.verbose)
         )
 
-        self.write_tensor(biases)
+        self.write_tensor(biases, huffman)
 
         # Weights stored as [num_features][outputs]
         offset = 0
@@ -212,7 +220,7 @@ class NNUEWriter:
             )
             offset += n
 
-            self.write_tensor(segment_weight)
+            self.write_tensor(segment_weight, huffman)
 
     def write_fc_layer(
         self,
@@ -322,15 +330,22 @@ class NNUEReader:
         self.description = self.f.read(desc_len).decode("utf-8")
         return header_hash
 
-    def tensor(self, dtype: npt.DTypeLike, shape: Sequence[int]) -> torch.Tensor:
+    def tensor(
+        self, dtype: npt.DTypeLike, shape: Sequence[int], huffman: bool = False
+    ) -> torch.Tensor:
         count = reduce(operator.mul, shape, 1)
-        itemsize = np.dtype(dtype).itemsize
-        raw = self.f.read(count * itemsize)
-        if len(raw) != count * itemsize:
-            raise EOFError(
-                f"Unexpected end of file: expected {count * itemsize} bytes, got {len(raw)}"
-            )
-        d = np.frombuffer(raw, dtype=dtype)
+        dtype = np.dtype(dtype)
+        if huffman:
+            d = read_huffman(self.f, dtype, count)
+        else:
+            num_bytes = count * dtype.itemsize
+            raw = self.f.read(num_bytes)
+            if len(raw) != num_bytes:
+                raise EOFError(
+                    f"Unexpected end of file: expected {num_bytes} bytes, "
+                    f"got {len(raw)}"
+                )
+            d = np.frombuffer(raw, dtype=dtype)
         d = torch.from_numpy(d.astype(np.float32))
         d = d.reshape(shape)
         return d
@@ -338,12 +353,16 @@ class NNUEReader:
     def read_feature_transformer(self, layer) -> None:
         L1 = layer.num_outputs
 
-        bias = self.tensor(np.int16, [L1])
+        start = self.f.tell()
+        huffman = self.f.read(len(HUFFMAN_MAGIC)) == HUFFMAN_MAGIC
+        self.f.seek(start)
+
+        bias = self.tensor(np.int16, [L1], huffman=huffman)
         segments = []
 
         for feature in layer.features:
             dtype = np.int8 if feature.EXPORT_WEIGHT_DTYPE == torch.int8 else np.int16
-            s = self.tensor(dtype, [feature.NUM_REAL_FEATURES, L1])
+            s = self.tensor(dtype, [feature.NUM_REAL_FEATURES, L1], huffman)
             segments.append(s)
 
         weight = torch.cat(segments, dim=0)
