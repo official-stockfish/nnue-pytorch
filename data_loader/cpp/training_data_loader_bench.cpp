@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <iomanip>
 #include <fstream>
@@ -40,6 +41,8 @@ struct CliConfig {
     DataloaderIOConfig   io_config;
     int                  batch_size;
     bool                 cyclic;
+    double               out_offset;
+    double               out_scaling;
 };
 
 const CliConfig default_cli_config = {
@@ -70,7 +73,9 @@ const CliConfig default_cli_config = {
   .hll_config = {.initial_hll = nullptr, .initial_hll_size = 0, .initial_total = 0},
   .io_config  = {.balance_window_mb = 400, .shuffle_buffer_entries = 0},
   .batch_size = 131072,
-  .cyclic     = true};
+  .cyclic     = true,
+  .out_offset = 289.1258344152218,
+  .out_scaling = 379.98724077106635};
 
 // Robustly get the directory containing the current executable (Linux specific)
 fs::path get_executable_dir() {
@@ -157,6 +162,16 @@ CliConfig build_config_from_map(const std::map<std::string, std::string>& m) {
         return (lower_s == "1" || lower_s == "true");
     };
 
+    // Optional keys: absent keys fall back to the given default.
+    auto opt_double = [&m](const std::string& key, double def) {
+        auto it = m.find(key);
+        return it == m.end() ? def : std::stod(it->second);
+    };
+    auto opt_int = [&m](const std::string& key, int def) {
+        auto it = m.find(key);
+        return it == m.end() ? def : std::stoi(it->second);
+    };
+
     return {.skip_config =
               {
                 .filtered                = parse_bool(m.at("filtered")),
@@ -179,6 +194,9 @@ CliConfig build_config_from_map(const std::map<std::string, std::string>& m) {
                 .ply_y3                  = std::stod(m.at("ply_y3")),
                 .ply_x4                  = std::stod(m.at("ply_x4")),
                 .ply_y4                  = std::stod(m.at("ply_y4")),
+                .tree_sample_accept      = opt_double("tree_sample_accept", 0.0),
+                .decided_score           = opt_int("decided_score", 0),
+                .decided_accept          = opt_double("decided_accept", 0.0),
               },
             .ddp_config = {.rank       = std::stoi(m.at("ddp_config.rank")),
                            .world_size = std::stoi(m.at("ddp_config.world_size"))},
@@ -190,7 +208,9 @@ CliConfig build_config_from_map(const std::map<std::string, std::string>& m) {
                                                      ? std::stoi(m.at("io.shuffle_buffer_entries"))
                                                      : 0},
             .batch_size = std::stoi(m.at("batch_size")),
-            .cyclic     = parse_bool(m.at("cyclic"))};
+            .cyclic     = parse_bool(m.at("cyclic")),
+             .out_offset = opt_double("out_offset", 289.1258344152218),
+             .out_scaling = opt_double("out_scaling", 379.98724077106635)};
 }
 
 #ifdef NNUE_LOADER_STATISTICS
@@ -204,10 +224,40 @@ struct DistributionReport {
     uint64_t              total_count   = 0;
     std::vector<uint64_t> ply_counts;
     size_t                max_plies_plus_one;
+    size_t                ply_bucket_width;
 
-    DistributionReport(size_t max_plies) :
-        ply_counts(max_plies + 2),
-        max_plies_plus_one(max_plies + 1) { }
+    // Eval (score) distribution in the units stored in the binpack
+    // (`TrainingDataEntry::score`, as consumed by the dataloader's skip
+    // filters). Two resolutions: a fine histogram over the core range around
+    // zero and a coarse one covering the full observed range; both clamp
+    // out-of-range scores into the nearest edge bucket.
+    static constexpr int    EVAL_FINE_BUCKET   = 25;    // units per bucket
+    static constexpr int    EVAL_FINE_RANGE    = 2000;  // covers [-2000, 2000)
+    static constexpr int    EVAL_FINE_BUCKETS  = 2 * EVAL_FINE_RANGE / EVAL_FINE_BUCKET;
+    static constexpr int    EVAL_COARSE_BUCKET = 250;
+    static constexpr int    EVAL_COARSE_RANGE  = 27000;
+    static constexpr int    EVAL_COARSE_BUCKETS = 2 * EVAL_COARSE_RANGE / EVAL_COARSE_BUCKET;
+    uint64_t                eval_fine_counts[EVAL_FINE_BUCKETS]   = {0};
+    uint64_t                eval_coarse_counts[EVAL_COARSE_BUCKETS] = {0};
+    std::int64_t            eval_sum                  = 0;
+    std::int64_t            eval_sumsq                = 0;
+    int                     eval_min_seen             = 0x7fffffff;
+    int                     eval_max_seen             = -0x7fffffff;
+    uint64_t                eval_zero_count           = 0;
+    uint64_t                eval_abs_le100_count      = 0;
+    uint64_t                eval_abs_le400_count      = 0;
+    uint64_t                eval_abs_ge1000_count     = 0;
+    static constexpr int    PF_BUCKETS = 100;
+    uint64_t                pf_counts[PF_BUCKETS] = {0};
+    double                  pf_offset;
+    double                  pf_scaling;
+
+    DistributionReport(size_t max_plies, double out_offset, double out_scaling) :
+        ply_counts(max_plies / std::max<size_t>(1, (max_plies + 99) / 100) + 1),
+        max_plies_plus_one(ply_counts.size() - 1),
+        ply_bucket_width(std::max<size_t>(1, (max_plies + 99) / 100)),
+        pf_offset(out_offset),
+        pf_scaling(out_scaling) { }
 
     void add_batch(const SparseBatch* batch, int b_size) {
         if (!batch)
@@ -217,6 +267,7 @@ struct DistributionReport {
         {
             int    pc  = batch->entries_copy[i].pos.piecesBB().count();
             size_t ply = static_cast<size_t>(batch->entries_copy[i].ply);
+            int    sc  = batch->entries_copy[i].score;
 
             if (pc >= 0 && pc <= 32)
             {
@@ -225,12 +276,48 @@ struct DistributionReport {
 
             if (ply >= 0)
             {
-                int ply_index = (ply > max_plies_plus_one) ? max_plies_plus_one : ply;
+                int ply_index = static_cast<int>(std::min(ply / ply_bucket_width, max_plies_plus_one));
                 ply_counts[ply_index]++;
             }
 
+            int fb = std::clamp((sc + EVAL_FINE_RANGE) / EVAL_FINE_BUCKET, 0, EVAL_FINE_BUCKETS - 1);
+            eval_fine_counts[fb]++;
+            int cb =
+              std::clamp((sc + EVAL_COARSE_RANGE) / EVAL_COARSE_BUCKET, 0, EVAL_COARSE_BUCKETS - 1);
+            eval_coarse_counts[cb]++;
+
+            eval_sum += sc;
+            eval_sumsq += static_cast<std::int64_t>(sc) * sc;
+            eval_min_seen = std::min(eval_min_seen, sc);
+            eval_max_seen = std::max(eval_max_seen, sc);
+            if (sc == 0)
+                eval_zero_count++;
+            int asc = sc < 0 ? -sc : sc;
+            if (asc <= 100)
+                eval_abs_le100_count++;
+            if (asc <= 400)
+                eval_abs_le400_count++;
+            if (asc >= 1000)
+                eval_abs_ge1000_count++;
+
+            const double s  = (sc - pf_offset) / pf_scaling;
+            const double sm = (-sc - pf_offset) / pf_scaling;
+            auto sigmoid = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+            const double pf = 0.5 * (1.0 + sigmoid(s) - sigmoid(sm));
+            const int bucket = std::clamp(static_cast<int>(pf * PF_BUCKETS), 0, PF_BUCKETS - 1);
+            pf_counts[bucket]++;
+
             total_count++;
         }
+    }
+
+    static constexpr int HISTOGRAM_WIDTH = 80;
+
+    static int histogram_bar_width(uint64_t count, uint64_t max_count) {
+        if (count == 0 || max_count == 0)
+            return 0;
+        const int width = static_cast<int>((HISTOGRAM_WIDTH * count + max_count / 2) / max_count);
+        return std::max(1, width);
     }
 
     void
@@ -239,19 +326,156 @@ struct DistributionReport {
         std::cout << std::setw(5) << (is_ply ? "Ply" : "PC") << " | " << std::setw(12) << "Count"
                   << " | Share" << std::endl;
         std::cout << "--------------------------------------------------" << std::endl;
+        const uint64_t max_count = *std::max_element(counts, counts + size);
         for (int i = 0; i < size; ++i)
         {
             if (counts[i] == 0)
                 continue;
             double share     = (total_count > 0) ? (double) counts[i] / total_count : 0;
-            int    bar_width = static_cast<int>(share * 60);
+            int    bar_width = histogram_bar_width(counts[i], max_count);
 
-            std::string label =
-              (is_ply && i == size - 1) ? ">=" + std::to_string(i) : std::to_string(i);
+            std::string label;
+            if (is_ply)
+            {
+                const size_t lo = static_cast<size_t>(i) * ply_bucket_width;
+                const size_t hi = lo + ply_bucket_width - 1;
+                label = (i == size - 1)   ? ">=" + std::to_string(lo)
+                        : (lo == hi)        ? std::to_string(lo)
+                                            : std::to_string(lo) + "–" + std::to_string(hi);
+            }
+            else
+            {
+                label = std::to_string(i);
+            }
 
             std::cout << std::setw(5) << label << " | " << std::setw(12) << counts[i] << " | "
                       << std::fixed << std::setprecision(2) << std::setw(6) << (share * 100.0)
                       << "% " << std::string(bar_width, '#') << std::endl;
+        }
+        std::cout << "--------------------------------------------------" << std::endl;
+    }
+
+    // Approximate the p-th percentile (p in [0, 100]) from the fine eval
+    // histogram, with linear interpolation inside the containing bucket.
+    // Edge buckets are clamped, so extreme percentiles saturate there.
+    double eval_percentile(double p) const {
+        if (total_count == 0)
+            return 0.0;
+        std::uint64_t target = static_cast<std::uint64_t>(p / 100.0 * (double) total_count);
+        if (target >= total_count)
+            target = total_count - 1;
+        std::uint64_t cum = 0;
+        for (int b = 0; b < EVAL_FINE_BUCKETS; ++b)
+        {
+            if (cum + eval_fine_counts[b] > target)
+            {
+                double lo   = -EVAL_FINE_RANGE + b * EVAL_FINE_BUCKET;
+                double within = (double) (target - cum) + 0.5;
+                return lo + (within / (double) eval_fine_counts[b]) * EVAL_FINE_BUCKET;
+            }
+            cum += eval_fine_counts[b];
+        }
+        return EVAL_FINE_RANGE;
+    }
+
+    void print_eval_summary() const {
+        std::cout << "\n=== Eval Summary (score units, as stored) ===" << std::endl;
+        double n    = (double) total_count;
+        double mean = (double) eval_sum / n;
+        double var  = (double) eval_sumsq / n - mean * mean;
+        if (var < 0.0)
+            var = 0.0;
+        std::cout << std::fixed << std::setprecision(1);
+        std::cout << "mean " << std::setw(8) << mean << "   std " << std::setw(8) << std::sqrt(var)
+                  << "   min " << eval_min_seen << "   max " << eval_max_seen << std::endl;
+        std::cout << "median " << std::setw(8) << eval_percentile(50.0) << std::endl;
+        std::cout << "percentiles:";
+        for (double p : {1.0, 5.0, 10.0, 25.0, 75.0, 90.0, 95.0, 99.0})
+        {
+            std::cout << "  p" << std::setprecision(0) << p << "=" << std::setprecision(1)
+                      << eval_percentile(p);
+        }
+        std::cout << std::endl;
+        double z = (double) eval_zero_count / n;
+        double le100 = (double) eval_abs_le100_count / n;
+        double le400 = (double) eval_abs_le400_count / n;
+        double ge1000 = (double) eval_abs_ge1000_count / n;
+        std::cout << std::setprecision(2);
+        std::cout << "|eval| <= 100: " << std::setw(6) << (le100 * 100.0) << "%   "
+                  << "|eval| <= 400: " << std::setw(6) << (le400 * 100.0) << "%   "
+                  << "|eval| >= 1000 (decided threshold): " << std::setw(6) << (ge1000 * 100.0)
+                  << "%   eval == 0: " << std::setw(6) << (z * 100.0) << "%" << std::endl;
+        std::cout << "--------------------------------------------------" << std::endl;
+    }
+
+    void print_eval_histogram() const {
+        std::cout << "\n=== Eval Distribution, coarse (full range, "
+                  << EVAL_COARSE_BUCKET << "-unit buckets) ===" << std::endl;
+        std::cout << std::setw(8) << "from" << std::setw(8) << "to" << " | " << std::setw(12)
+                  << "Count" << " | Share" << std::endl;
+        std::cout << "--------------------------------------------------" << std::endl;
+        const uint64_t max_count_coarse = *std::max_element(eval_coarse_counts, eval_coarse_counts + EVAL_COARSE_BUCKETS);
+        for (int b = 0; b < EVAL_COARSE_BUCKETS; ++b)
+        {
+            if (eval_coarse_counts[b] == 0)
+                continue;
+            int    lo    = -EVAL_COARSE_RANGE + b * EVAL_COARSE_BUCKET;
+            double share = (total_count > 0) ? (double) eval_coarse_counts[b] / (double) total_count : 0;
+            int    bar_width = histogram_bar_width(eval_coarse_counts[b], max_count_coarse);
+            std::cout << std::setw(8) << (b == 0 ? std::string("<=") + std::to_string(lo)
+                                                 : std::to_string(lo))
+                      << std::setw(8) << (b == EVAL_COARSE_BUCKETS - 1
+                                            ? std::string(">=") + std::to_string(lo)
+                                            : std::to_string(lo + EVAL_COARSE_BUCKET))
+                      << " | " << std::setw(12) << eval_coarse_counts[b] << " | " << std::fixed
+                      << std::setprecision(2) << std::setw(6) << (share * 100.0) << "% "
+                      << std::string(bar_width, '#') << std::endl;
+        }
+        std::cout << "--------------------------------------------------" << std::endl;
+
+        std::cout << "\n=== Eval Distribution, fine (|eval| <= " << EVAL_FINE_RANGE
+                  << ", 25-unit buckets) ===" << std::endl;
+        std::cout << std::setw(8) << "from" << std::setw(8) << "to" << " | " << std::setw(12)
+                  << "Count" << " | Share" << std::endl;
+        std::cout << "--------------------------------------------------" << std::endl;
+        const uint64_t max_count_fine = *std::max_element(eval_fine_counts, eval_fine_counts + EVAL_FINE_BUCKETS);
+        for (int b = 0; b < EVAL_FINE_BUCKETS; ++b)
+        {
+            if (eval_fine_counts[b] == 0)
+                continue;
+            int    lo    = -EVAL_FINE_RANGE + b * EVAL_FINE_BUCKET;
+            double share = (total_count > 0) ? (double) eval_fine_counts[b] / (double) total_count : 0;
+            int    bar_width = histogram_bar_width(eval_fine_counts[b], max_count_fine);
+            std::cout << std::setw(8) << (b == 0 ? std::string("<=") + std::to_string(lo)
+                                                 : std::to_string(lo))
+                      << std::setw(8) << (b == EVAL_FINE_BUCKETS - 1
+                                            ? std::string(">=") + std::to_string(lo)
+                                            : std::to_string(lo + EVAL_FINE_BUCKET))
+                      << " | " << std::setw(12) << eval_fine_counts[b] << " | " << std::fixed
+                      << std::setprecision(2) << std::setw(6) << (share * 100.0) << "% "
+                      << std::string(bar_width, '#') << std::endl;
+        }
+        std::cout << "--------------------------------------------------" << std::endl;
+    }
+
+    void print_pf_histogram() const {
+        std::cout << "\n=== PF Distribution (out_offset=" << pf_offset
+                  << ", out_scaling=" << pf_scaling << ") ===" << std::endl;
+        std::cout << std::setw(8) << "from" << std::setw(8) << "to" << " | " << std::setw(12)
+                  << "Count" << " | Share" << std::endl;
+        std::cout << "--------------------------------------------------" << std::endl;
+        const uint64_t max_count_pf = *std::max_element(pf_counts, pf_counts + PF_BUCKETS);
+        for (int b = 0; b < PF_BUCKETS; ++b)
+        {
+            if (pf_counts[b] == 0)
+                continue;
+            const double lo   = b / static_cast<double>(PF_BUCKETS);
+            const double hi   = (b + 1) / static_cast<double>(PF_BUCKETS);
+            const double share = static_cast<double>(pf_counts[b]) / total_count;
+            const int bar_width = histogram_bar_width(pf_counts[b], max_count_pf);
+            std::cout << std::fixed << std::setprecision(2) << std::setw(8) << lo << std::setw(8)
+                      << hi << " | " << std::setw(12) << pf_counts[b] << " | " << std::setw(6)
+                      << (share * 100.0) << "% " << std::string(bar_width, '#') << std::endl;
         }
         std::cout << "--------------------------------------------------" << std::endl;
     }
@@ -264,6 +488,9 @@ struct DistributionReport {
         }
         print_histogram("Piece Count Distribution", pc_counts, 33, false);
         print_histogram("Ply Distribution", ply_counts.data(), max_plies_plus_one + 1, true);
+        print_eval_summary();
+        print_eval_histogram();
+        print_pf_histogram();
         std::cout << "Total entries tracked: " << total_count << std::endl;
     }
 };
@@ -287,7 +514,7 @@ void run_report(int          concurrency,
       "Full_Threats+PP_3Wide+K32H3", "piececount:queen:pawnhalf:manyoffi", concurrency, file_count,
       files, batch_size, cyclic, skip_config, ddp_config, hll_config, cli_config.io_config));
 
-    DistributionReport report(max_plies);
+    DistributionReport report(max_plies, cli_config.out_offset, cli_config.out_scaling);
 
     std::cout << "Sampling dataloader stream..." << std::endl;
 
@@ -528,7 +755,7 @@ void run_bench(int          concurrency,
 int main(int argc, char** argv) {
     int         concurrency       = std::thread::hardware_concurrency();
     size_t      iteration_count   = 1000;
-    size_t      max_plies         = 100;
+    size_t      max_plies         = 200;
     int         do_cache_files    = 0;
     std::string cli_settings_path = "";
 
