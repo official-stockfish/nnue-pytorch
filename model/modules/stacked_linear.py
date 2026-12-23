@@ -3,6 +3,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ..quantize import QuantizationManager
+from . import padded_grouped_linear as _padded
 
 try:
     from .grouped_linear import grouped_l1, grouped_l1_applicable, grouped_l1_preferred
@@ -126,6 +127,10 @@ class StackedLinear(nn.Module):
             x, weight, bias, self.count
         ):
             return grouped_l1(x, weight, bias, ls_indices, self.count)
+        if grouped_l1_preferred(self.count) and _padded.applicable(x, weight, bias):
+            return _padded.padded_grouped_linear(
+                x, weight, bias, ls_indices, self.count
+            )
 
         stacked_output = F.linear(x, weight, bias)
 
@@ -210,6 +215,12 @@ class FactorizedStackedLinear(StackedLinear):
             x, merged_weight, merged_bias, self.count
         ):
             return grouped_l1(x, merged_weight, merged_bias, ls_indices, self.count)
+        if grouped_l1_preferred(self.count) and _padded.applicable(
+            x, merged_weight, merged_bias
+        ):
+            return _padded.padded_grouped_linear(
+                x, merged_weight, merged_bias, ls_indices, self.count
+            )
 
         stacked_output = F.linear(x, merged_weight, merged_bias)
 
