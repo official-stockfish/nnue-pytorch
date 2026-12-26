@@ -27,6 +27,7 @@ THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #pragma once
 
 #include <cstdio>
+#include <bit>
 #include <cassert>
 #include <stdexcept>
 #include <cstdint>
@@ -268,10 +269,12 @@ namespace binpack
         std::uint16_t numPlies;
         unsigned char* movetext;
 
-        PackedMoveScoreListReader(const TrainingDataEntry& entry_, unsigned char* movetext_, std::uint16_t numPlies_) :
+        PackedMoveScoreListReader(const TrainingDataEntry& entry_, unsigned char* movetext_,
+                                  std::uint16_t numPlies_, std::size_t availableBytes = 0) :
             entry(entry_),
             numPlies(numPlies_),
             movetext(movetext_),
+            m_availableBytes(availableBytes),
             m_lastScore(-entry_.score)
         {
 
@@ -280,32 +283,38 @@ namespace binpack
         [[nodiscard]] std::uint8_t extractBitsLE8(std::size_t count)
         {
             if (count == 0) return 0;
+            assert(count <= 8);
 
-            if (m_readBitsLeft == 0)
-            {
-                m_readOffset += 1;
-                m_readBitsLeft = 8;
-            }
-
-            const std::uint8_t byte = movetext[m_readOffset] << (8 - m_readBitsLeft);
-            std::uint8_t bits = byte >> (8 - count);
-
-            if (count > m_readBitsLeft)
-            {
-                const auto spillCount = count - m_readBitsLeft;
-                bits |= movetext[m_readOffset + 1] >> (8 - spillCount);
-
-                m_readBitsLeft += 8;
-                m_readOffset += 1;
-            }
-
-            m_readBitsLeft -= count;
-
-            return bits;
+            // Read only the bytes touched by this field, even at the end of a chunk.
+            // For a single-byte field the duplicated low byte is shifted out.
+            const auto start = m_bitOffset;
+            m_bitOffset += count;
+            const unsigned window = (movetext[start / 8] << 8) | movetext[(m_bitOffset - 1) / 8];
+            return (window >> (16 - (start % 8) - count)) & ((1u << count) - 1);
         }
 
         [[nodiscard]] std::uint16_t extractVle16(std::size_t blockSize)
         {
+            // Four five-bit groups fit in one unaligned window, even at bit offset 7.
+            const auto byte = m_bitOffset / 8;
+            if (blockSize == 4 && byte + 4 <= m_availableBytes)
+            {
+                const auto* p = movetext + byte;
+                const std::uint32_t word = (std::uint32_t(p[0]) << 24) | (p[1] << 16)
+                                         | (p[2] << 8) | p[3];
+                const auto bits = word << (m_bitOffset % 8);
+
+                // Each group starts with a continuation bit followed by four payload bits.
+                const auto stops = ~bits & 0b10000'10000'10000'10000'000000000000u;
+                if (!stops) throw std::runtime_error("Invalid binpack score length");
+                const unsigned groups = 1 + std::countl_zero(stops) / 5;
+                m_bitOffset += groups * 5;
+
+                const unsigned value = ((bits >> 27) & 0x000f) | ((bits >> 18) & 0x00f0)
+                                     | ((bits >>  9) & 0x0f00) | ( bits        & 0xf000);
+                return value & ((1u << (4 * groups)) - 1);
+            }
+
             auto mask = (1 << blockSize) - 1;
             std::uint16_t v = 0;
             std::size_t offset = 0;
@@ -323,7 +332,7 @@ namespace binpack
             return v;
         }
 
-        [[nodiscard]] TrainingDataEntry nextEntry()
+        [[nodiscard]] const TrainingDataEntry& nextEntry()
         {
             entry.pos.doMove(entry.move);
             auto [move, score] = nextMoveScore(entry.pos);
@@ -469,12 +478,12 @@ namespace binpack
 
         [[nodiscard]] std::size_t numReadBytes()
         {
-            return m_readOffset + (m_readBitsLeft != 8);
+            return (m_bitOffset + 7) / 8;
         }
 
     private:
-        std::size_t m_readBitsLeft = 8;
-        std::size_t m_readOffset = 0;
+        std::size_t m_bitOffset = 0;
+        std::size_t m_availableBytes;
         std::int16_t m_lastScore = 0;
         std::uint16_t m_numReadPlies = 0;
     };
@@ -493,15 +502,20 @@ namespace binpack
 
         [[nodiscard]] TrainingDataEntry next(std::vector<unsigned char>& chunk)
         {
-            if (m_movelistReader.has_value())
+            return nextRef(chunk);
+        }
+
+        // Valid until the next read or reset of this ChunkReader.
+        [[nodiscard]] const TrainingDataEntry& nextRef(std::vector<unsigned char>& chunk)
+        {
+            if (m_movelistReader.has_value() && m_movelistReader->hasNext())
             {
                 auto& reader = m_movelistReader.value();
-                const auto entry = reader.nextEntry();
+                const auto& entry = reader.nextEntry();
 
                 if (!reader.hasNext())
                 {
                     m_offset += reader.numReadBytes();
-                    m_movelistReader.reset();
                     finishIfAtEnd(chunk);
                 }
 
@@ -511,17 +525,15 @@ namespace binpack
             const auto entry = readEntry(chunk);
 
             const std::uint16_t numPlies = readPlies(chunk);
+            const auto& reader = m_movelistReader.emplace(
+                entry, chunk.data() + m_offset, numPlies, chunk.size() - m_offset);
 
-            if (numPlies > 0)
-            {
-                m_movelistReader.emplace(entry, chunk.data() + m_offset, numPlies);
-            }
-            else
+            if (numPlies == 0)
             {
                 finishIfAtEnd(chunk);
             }
 
-            return entry;
+            return reader.entry;
         }
 
     private:

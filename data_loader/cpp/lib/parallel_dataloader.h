@@ -724,17 +724,10 @@ namespace binpack
                     }
                 } workerExit{this};
 
-                bool isEnd = fetchNextChunkFromSharedQueue(m_chunkReader, m_chunk);
-
-                while(!isEnd && !m_stopFlag.load())
+                while (!m_stopFlag.load() && !fetchNextChunkFromSharedQueue(m_chunkReader, m_chunk))
                 {
-                    const auto e = m_chunkReader.next(m_chunk);
+                    const auto& e = m_chunkReader.nextRef(m_chunk);
                     if (m_counter) ++preskip_count;
-
-                    if (!m_chunkReader.hasNext(m_chunk))
-                    {
-                        isEnd = fetchNextChunkFromSharedQueue(m_chunkReader, m_chunk);
-                    }
 
                     if (!m_skipPredicate || !m_skipPredicate(e))
                     {
