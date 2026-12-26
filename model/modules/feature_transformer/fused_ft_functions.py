@@ -2,7 +2,7 @@ import numpy as np
 import torch
 from torch import autograd
 
-from . import tiled_ft_backward
+from . import sorted_ft_backward, tiled_ft_backward
 from .tiled_ft_prep import claim_prep
 
 _HAS_CUPY_KERNELS = False
@@ -118,6 +118,19 @@ class FusedDoubleFtFunction(autograd.Function):
                 weight.shape[0],
                 max_ft_activation,
                 prep,
+            )
+            return None, None, None, None, grad_weight, grad_bias, None, None
+
+        if sorted_ft_backward.enabled(l1_size):
+            grad_weight, grad_bias = sorted_ft_backward.backward(
+                us,
+                them,
+                white_indices,
+                black_indices,
+                grad_l0,
+                clamped_out,
+                weight.shape[0],
+                max_ft_activation,
             )
             return None, None, None, None, grad_weight, grad_bias, None, None
 
