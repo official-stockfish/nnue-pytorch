@@ -102,6 +102,13 @@ constexpr std::uint64_t pawn_pair_mask(int sq) {
     return files & ~Rank1 & ~Rank8 & ~(1ULL << sq);
 }
 
+constexpr auto pawn_pair_masks = []() {
+    std::array<std::uint64_t, 64> masks{};
+    for (int sq = 0; sq < 64; ++sq)
+        masks[sq] = pawn_pair_mask(sq);
+    return masks;
+}();
+
 using ThreatOffsetTable = std::array<std::array<int, 66>, 10>;
 
 struct ThreatFeatureCalculation {
@@ -191,107 +198,95 @@ struct FullThreats {
 
     // clang-format on
 
-    static int
-    threat_index(Color perspective, Piece attkr, Square from, Square to, Piece attkd, Square ksq) {
-        from = (Square) ((int) from ^ (int) OrientTBL[(int) perspective][(int) ksq]);
-        to   = (Square) ((int) to ^ (int) OrientTBL[(int) perspective][(int) ksq]);
+    // from, to and both pieces as seen from the perspective
+    template<PieceType Attkr>
+    static int threat_index(Color attkr_color, int from, int to, Piece attkd) {
+        const auto& offsets = threatoffsets[threat_piece(Piece(Attkr, attkr_color))];
+        const int   slot    = map[(int) Attkr][(int) attkd.type()];
+        Bitboard    attacks = Attkr == PieceType::Pawn
+                              ? bb::pawnAttacks(Bitboard::square(Square(from)), attkr_color)
+                              : bb::detail::pseudoAttacks()[Attkr][Square(from)];
 
-        if (perspective == Color::Black)
+        return offsets[65]
+             + (int(attkd.color()) * (numvalidtargets[(int) Attkr] / 2) + slot) * offsets[64]
+             + offsets[from] + (Bitboard::fromBits((1ULL << to) - 1) & attacks).count();
+    }
+
+    // Pieces that make a feature when attacked by Attkr. Kings are never targets.
+    template<PieceType Attkr>
+    static Bitboard valid_targets(const Position& pos) {
+        Bitboard targets = Bitboard::none();
+        for (int pt = 0; pt < PIECE_TYPE_NB; ++pt)
+            if (map[(int) Attkr][pt] >= 0)
+                targets |= pos.piecesBB(Piece(PieceType(pt), Color::White))
+                         | pos.piecesBB(Piece(PieceType(pt), Color::Black));
+        return targets;
+    }
+
+    static int*
+    append_pawn_threats(const Position& pos, int* out, Color color, Color c, int orient) {
+        const Color    attkr_color = Color((int) c ^ (int) color);
+        const Bitboard bb          = pos.piecesBB(Piece(PieceType::Pawn, c));
+        // Pawn targets are handled by PP_3Wide
+        const Bitboard targets = valid_targets<PieceType::Pawn>(pos);
+
+        auto right   = (c == Color::White) ? Offset(1, 1) : Offset(-1, -1);
+        auto left    = (c == Color::White) ? Offset(-1, 1) : Offset(1, -1);
+        int  r_delta = (c == Color::White) ? 9 : -9;
+        int  l_delta = (c == Color::White) ? 7 : -7;
+
+        for (Square to : bb.shifted(right) & targets)
         {
-            attkr = Piece::fromId((int) attkr ^ 1);
-            attkd = Piece::fromId((int) attkd ^ 1);
+            const Piece attkd = Piece::fromId((int) pos.pieceAt(to) ^ (int) color);
+            *out++            = threat_index<PieceType::Pawn>(
+              attkr_color, ((int) to - r_delta) ^ orient, (int) to ^ orient, attkd);
         }
+        for (Square to : bb.shifted(left) & targets)
+        {
+            const Piece attkd = Piece::fromId((int) pos.pieceAt(to) ^ (int) color);
+            *out++            = threat_index<PieceType::Pawn>(
+              attkr_color, ((int) to - l_delta) ^ orient, (int) to ^ orient, attkd);
+        }
+        return out;
+    }
 
-        int slot = map[(int) attkr.type()][(int) attkd.type()];
-        if (slot < 0)
-            return -1;
+    template<PieceType Attkr>
+    static int* append_threats(const Position& pos, int* out, Color color, Color c, int orient) {
+        const Color    attkr_color = Color((int) c ^ (int) color);
+        const Bitboard occupied    = pos.piecesBB();
+        const Bitboard targets     = valid_targets<Attkr>(pos);
 
-        bool enemy = attkr.color() != attkd.color();
-        if (attkr.type() == attkd.type() && (enemy || attkr.type() != PieceType::Pawn) && from < to)
-            return -1;
-
-        Bitboard attacks  = attkr.type() == PieceType::Pawn
-                            ? bb::pawnAttacks(Bitboard::square(from), attkr.color())
-                            : bb::detail::pseudoAttacks()[attkr.type()][from];
-        int      attacker = threat_piece(attkr);
-        return int(threatoffsets[attacker][65]
-                   + (int(attkd.color()) * (numvalidtargets[(int) attkr.type()] / 2) + slot)
-                       * threatoffsets[attacker][64]
-                   + threatoffsets[attacker][(int) from]
-                   + (Bitboard::fromBits((1ULL << (int) to) - 1) & attacks).count());
+        for (Square from : pos.piecesBB(Piece(Attkr, c)))
+        {
+            const int from_oriented = (int) from ^ orient;
+            for (Square to : bb::attacks<Attkr>(from, occupied) & targets)
+            {
+                const int   to_oriented = (int) to ^ orient;
+                const Piece attkd       = Piece::fromId((int) pos.pieceAt(to) ^ (int) color);
+                *out = threat_index<Attkr>(attkr_color, from_oriented, to_oriented, attkd);
+                // Mutual attacks of the same piece type count only once. That is hard
+                // to predict, so let the next feature overwrite the duplicate.
+                out += attkd.type() != Attkr || from_oriented > to_oriented;
+            }
+        }
+        return out;
     }
 
     static std::pair<int, int>
     fill_features_sparse(const TrainingDataEntry& e, int* features, Color color) {
-        auto& pos    = e.pos;
-        auto  pieces = pos.piecesBB();
-        // Kings are never targets; exclude them upfront
-        auto  piecesNoK   = pieces & ~pos.piecesBB(whiteKing) & ~pos.piecesBB(blackKing);
-        auto  ksq         = pos.kingSquare(color);
-        Color order[2][2] = {{Color::White, Color::Black}, {Color::Black, Color::White}};
-        int   k           = 0;
+        const Position& pos    = e.pos;
+        const int       orient = (int) OrientTBL[(int) color][(int) pos.kingSquare(color)];
+        int*            out    = features;
 
-        for (int i = (int) Color::White; i <= (int) Color::Black; i++)
+        for (Color c : {color, !color})
         {
-            Color c = order[(int) color][i];
-
-            // ---- Pawn attacks ----
-            {
-                Piece    attkr    = Piece(PieceType::Pawn, c);
-                Bitboard bb       = pos.piecesBB(attkr);
-                auto     allPawns = pos.piecesBB(whitePawn) | pos.piecesBB(blackPawn);
-
-                // Diagonal pawn threats exclude pawn targets (those are handled by PP_3Wide)
-                auto diagTargets = piecesNoK & ~allPawns;
-
-                auto right   = (c == Color::White) ? Offset(1, 1) : Offset(-1, -1);
-                auto left    = (c == Color::White) ? Offset(-1, 1) : Offset(1, -1);
-                int  r_delta = (c == Color::White) ? 9 : -9;
-                int  l_delta = (c == Color::White) ? 7 : -7;
-
-                for (Square to : bb.shifted(right) & diagTargets)
-                {
-                    Square from  = Square((int) to - r_delta);
-                    Piece  attkd = pos.pieceAt(to);
-                    int    index = threat_index(color, attkr, from, to, attkd, ksq);
-                    if (index >= 0)
-                    {
-                        features[k++] = index;
-                    }
-                }
-                for (Square to : bb.shifted(left) & diagTargets)
-                {
-                    Square from  = Square((int) to - l_delta);
-                    Piece  attkd = pos.pieceAt(to);
-                    int    index = threat_index(color, attkr, from, to, attkd, ksq);
-                    if (index >= 0)
-                    {
-                        features[k++] = index;
-                    }
-                }
-            }
-
-            for (int j = (int) PieceType::Knight; j < (int) PieceType::King; j++)
-            {
-                Piece    attkr = Piece(PieceType(j), c);
-                Bitboard bb    = pos.piecesBB(attkr);
-
-                for (Square from : bb)
-                {
-                    Bitboard attacks = pos.attacks(from) & piecesNoK;
-                    for (Square to : attacks)
-                    {
-                        Piece attkd = pos.pieceAt(to);
-                        int   index = threat_index(color, attkr, from, to, attkd, ksq);
-                        if (index >= 0)
-                        {
-                            features[k++] = index;
-                        }
-                    }
-                }
-            }
+            out = append_pawn_threats(pos, out, color, c, orient);
+            out = append_threats<PieceType::Knight>(pos, out, color, c, orient);
+            out = append_threats<PieceType::Bishop>(pos, out, color, c, orient);
+            out = append_threats<PieceType::Rook>(pos, out, color, c, orient);
+            out = append_threats<PieceType::Queen>(pos, out, color, c, orient);
         }
-        return {k, INPUTS};
+        return {int(out - features), INPUTS};
     }
 };
 
@@ -318,9 +313,6 @@ struct PP_3Wide {
         Color paired_color_oriented =
           static_cast<Color>(static_cast<int>(paired_color) ^ static_cast<int>(perspective));
 
-        if (from_oriented < a2 || from_oriented > h7 || to_oriented < a2 || to_oriented > h7)
-            return INPUTS;
-
         int id_a = make_pawn_id(color_oriented, from_oriented);
         int id_b = make_pawn_id(paired_color_oriented, to_oriented);
         int hi   = std::max(id_a, id_b);
@@ -345,20 +337,14 @@ struct PP_3Wide {
 
             for (Square from : bb)
             {
-                Bitboard targets =
-                  Bitboard::fromBits(pawn_pair_mask(static_cast<int>(from))) & allPawns;
+                // count each pair only once
+                Bitboard targets = Bitboard::fromBits(pawn_pair_masks[static_cast<int>(from)])
+                                 & bb::before(from) & allPawns;
                 for (Square to : targets)
                 {
-                    if (from < to)
-                        continue;
-
                     Color paired_color = pos.pieceAt(to).color();
                     int   index        = make_index(color, c, from, to, paired_color, ksq);
-                    if (index < INPUTS)
-                    {
-                        features[k] = index;
-                        ++k;
-                    }
+                    features[k++]      = index;
                 }
             }
         }
@@ -1030,17 +1016,18 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
     const uint64_t decided_skip_threshold = static_cast<uint64_t>(
       (1.0 - std::clamp(config.decided_accept, 0.0, 1.0)) * static_cast<double>(~0ULL));
 
+    static constexpr int VALUE_NONE = 32002;
+
+    // Mutable state is captured, so every thread must use its own copy of the predicate.
+    // This runs for every decoded position, where thread_local lookups are too slow.
     return [config, random_skip_threshold, tree_sample_skip_threshold, decided_skip_threshold,
             target_pc_weights_lut, target_pc_weights_total,
-            early_ply_accept_prob = std::move(early_ply_accept_prob)](const TrainingDataEntry& e) {
-        static constexpr int    VALUE_NONE = 32002;
-
+            early_ply_accept_prob = std::move(early_ply_accept_prob),
+            prng = rng::SplitMix64(), last_ply = -1, last_score = VALUE_NONE, alpha = 1.0,
+            pc_history_all = std::array<double, 33>{}, pc_history_all_total = 0.0,
+            step_count = uint64_t(0)](const TrainingDataEntry& e) mutable {
         if (e.ply == TREE_SAMPLE_PLY)
-            return e.score == VALUE_NONE
-                || rng::get_thread_local_rng()() < tree_sample_skip_threshold;
-
-        static thread_local int last_ply   = -1;
-        static thread_local int last_score = VALUE_NONE;
+            return e.score == VALUE_NONE || prng() < tree_sample_skip_threshold;
 
         // skip when score 0 was used as placeholder
         // detected through heuristic:
@@ -1063,8 +1050,6 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
         // Hard Early Ply Filter
         if (e.ply <= config.early_fen_skipping)
             return true;
-
-        auto& prng = rng::get_thread_local_rng();
 
         if (config.random_fen_skipping && (prng() < random_skip_threshold))
             return true;
@@ -1104,13 +1089,6 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
         const int pc = e.pos.piecesBB().count();
         if (pc < 0 || pc > 32)
             return true;
-
-        static thread_local double   alpha                   = 1.0;
-        static thread_local double   pc_history_all[33]      = {0};
-        static thread_local double   pc_history_passed[33]   = {0};
-        static thread_local double   pc_history_all_total    = 0;
-        static thread_local double   pc_history_passed_total = 0;
-        static thread_local uint64_t step_count              = 0;
 
         const double max_pc_skip_rate = 0.975;
 
@@ -1171,9 +1149,6 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
         {
             return true;
         }
-
-        pc_history_passed[pc] += 1.0;
-        pc_history_passed_total += 1.0;
 
         return false;
     };

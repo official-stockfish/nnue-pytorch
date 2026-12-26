@@ -684,6 +684,8 @@ namespace binpack
             {
                 std::vector<unsigned char> m_chunk{};
                 ChunkReader m_chunkReader{};
+                // The predicate has mutable state.
+                std::function<bool(const TrainingDataEntry&)> skipPredicate = m_skipPredicate;
                 // Small decode scratch; filtered entries are appended to
                 // the shared shuffle window pool in bulk.
                 std::vector<TrainingDataEntry> scratch;
@@ -729,7 +731,7 @@ namespace binpack
                     const auto& e = m_chunkReader.nextRef(m_chunk);
                     if (m_counter) ++preskip_count;
 
-                    if (!m_skipPredicate || !m_skipPredicate(e))
+                    if (!skipPredicate || !skipPredicate(e))
                     {
                         scratch.emplace_back(e);
                         if (m_counter)
