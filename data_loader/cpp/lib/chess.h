@@ -2957,17 +2957,10 @@ namespace chess
         {
             assert(sq.isOk());
 
-            switch (pt)
-            {
-            case PieceType::Bishop:
-                return attacks<PieceType::Bishop>(sq, occupied);
-            case PieceType::Rook:
-                return attacks<PieceType::Rook>(sq, occupied);
-            case PieceType::Queen:
-                return attacks<PieceType::Queen>(sq, occupied);
-            default:
-                return pseudoAttacks(pt, sq);
-            }
+            // The piece type is hard to predict, so select by mask instead of branching.
+            // King attacks are always a subset of the queen attacks.
+            return pseudoAttacks(pt, sq)
+                & (attacks<PieceType::Queen>(sq, occupied) | pseudoAttacks(PieceType::Knight, sq));
         }
 
         [[nodiscard]] constexpr Bitboard pawnAttacks(Bitboard pawns, Color color);
@@ -3155,7 +3148,7 @@ namespace chess
 
             static const EnumArray2<PieceType, Square, Bitboard>& pseudoAttacks()
             {
-                static const EnumArray2<PieceType, Square, Bitboard> s_pseudoAttacks = generatePseudoAttacks();
+                static constexpr EnumArray2<PieceType, Square, Bitboard> s_pseudoAttacks = generatePseudoAttacks();
                 return s_pseudoAttacks;
             }
 
@@ -5429,8 +5422,14 @@ namespace chess
 
     [[nodiscard]] inline CompressedPosition Position::compress() const
     {
-        auto compressPiece = [this](Square sq, Piece piece) -> std::uint8_t {
-            if (piece.type() == PieceType::Pawn) // it's likely to be a pawn
+        // Only kings need a special code without en passant and castling rights.
+        const bool anySpecial = m_epSquare != Square::none() || m_castlingRights != CastlingRights::None;
+        auto compressPiece = [this, anySpecial](Square sq, Piece piece) -> std::uint8_t {
+            if (!anySpecial && piece.type() != PieceType::King)
+            {
+                return static_cast<std::uint8_t>(ordinal(piece));
+            }
+            else if (piece.type() == PieceType::Pawn) // it's likely to be a pawn
             {
                 return detail::compressPawn(*this, sq, piece);
             }

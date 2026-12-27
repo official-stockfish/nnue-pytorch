@@ -257,8 +257,7 @@ namespace binpack
 
     [[nodiscard]] inline std::size_t usedBitsSafe(std::size_t value)
     {
-        if (value == 0) return 0;
-        return chess::util::usedBits(value - 1);
+        return std::bit_width(value - (value != 0));
     }
 
     static constexpr std::size_t scoreVleBlockSize = 4;
@@ -270,7 +269,7 @@ namespace binpack
         unsigned char* movetext;
 
         PackedMoveScoreListReader(const TrainingDataEntry& entry_, unsigned char* movetext_,
-                                  std::uint16_t numPlies_, std::size_t availableBytes = 0) :
+                                  std::uint16_t numPlies_, std::size_t availableBytes) :
             entry(entry_),
             numPlies(numPlies_),
             movetext(movetext_),
@@ -280,64 +279,60 @@ namespace binpack
 
         }
 
-        [[nodiscard]] std::uint8_t extractBitsLE8(std::size_t count)
+        // The next bits of the movetext, first one in the MSB. At least 57 are valid,
+        // which covers a whole ply: piece (<= 8), move (<= 8) and score (<= 20).
+        [[nodiscard]] std::uint64_t peekBits() const
         {
-            if (count == 0) return 0;
-            assert(count <= 8);
-
-            // Read only the bytes touched by this field, even at the end of a chunk.
-            // For a single-byte field the duplicated low byte is shifted out.
-            const auto start = m_bitOffset;
-            m_bitOffset += count;
-            const unsigned window = (movetext[start / 8] << 8) | movetext[(m_bitOffset - 1) / 8];
-            return (window >> (16 - (start % 8) - count)) & ((1u << count) - 1);
+            const std::size_t byte = m_bitOffset / 8;
+            std::uint64_t word = 0;
+            if (byte + 8 <= m_availableBytes) [[likely]]
+            {
+                const unsigned char* p = movetext + byte;
+                word = (std::uint64_t(p[0]) << 56) | (std::uint64_t(p[1]) << 48)
+                     | (std::uint64_t(p[2]) << 40) | (std::uint64_t(p[3]) << 32)
+                     | (std::uint64_t(p[4]) << 24) | (std::uint64_t(p[5]) << 16)
+                     | (std::uint64_t(p[6]) <<  8) |  std::uint64_t(p[7]);
+            }
+            else
+            {
+                // don't read past the end of the chunk
+                for (std::size_t i = byte; i < m_availableBytes; ++i)
+                    word |= std::uint64_t(movetext[i]) << (56 - 8 * (i - byte));
+            }
+            return word << (m_bitOffset % 8);
         }
 
-        [[nodiscard]] std::uint16_t extractVle16(std::size_t blockSize)
+        // Takes the leading count bits out of the window returned by peekBits().
+        [[nodiscard]] std::uint8_t extractBitsLE8(std::uint64_t& bits, std::size_t count)
         {
-            // Four five-bit groups fit in one unaligned window, even at bit offset 7.
-            const auto byte = m_bitOffset / 8;
-            if (blockSize == 4 && byte + 4 <= m_availableBytes)
-            {
-                const auto* p = movetext + byte;
-                const std::uint32_t word = (std::uint32_t(p[0]) << 24) | (p[1] << 16)
-                                         | (p[2] << 8) | p[3];
-                const auto bits = word << (m_bitOffset % 8);
+            assert(count <= 8);
 
-                // Each group starts with a continuation bit followed by four payload bits.
-                const auto stops = ~bits & 0b10000'10000'10000'10000'000000000000u;
-                if (!stops) throw std::runtime_error("Invalid binpack score length");
-                const unsigned groups = 1 + std::countl_zero(stops) / 5;
-                m_bitOffset += groups * 5;
+            const std::uint8_t value = (bits >> 1) >> (63 - count);
+            bits <<= count;
+            m_bitOffset += count;
+            return value;
+        }
 
-                const unsigned value = ((bits >> 27) & 0x000f) | ((bits >> 18) & 0x00f0)
-                                     | ((bits >>  9) & 0x0f00) | ( bits        & 0xf000);
-                return value & ((1u << (4 * groups)) - 1);
-            }
+        [[nodiscard]] std::uint16_t extractVle16(std::uint64_t window)
+        {
+            static_assert(scoreVleBlockSize == 4);
+            const std::uint32_t bits = window >> 32;
 
-            auto mask = (1 << blockSize) - 1;
-            std::uint16_t v = 0;
-            std::size_t offset = 0;
-            for(;;)
-            {
-                std::uint16_t block = extractBitsLE8(blockSize + 1);
-                v |= ((block & mask) << offset);
-                if (!(block >> blockSize))
-                {
-                    break;
-                }
+            // Each group starts with a continuation bit followed by four payload bits.
+            const auto stops = ~bits & 0b10000'10000'10000'10000'000000000000u;
+            if (!stops) throw std::runtime_error("Invalid binpack score length");
+            const unsigned groups = 1 + std::countl_zero(stops) / 5;
+            m_bitOffset += groups * 5;
 
-                offset += blockSize;
-            }
-            return v;
+            const unsigned value = ((bits >> 27) & 0x000f) | ((bits >> 18) & 0x00f0)
+                                 | ((bits >>  9) & 0x0f00) | ( bits        & 0xf000);
+            return value & ((1u << (4 * groups)) - 1);
         }
 
         [[nodiscard]] const TrainingDataEntry& nextEntry()
         {
             entry.pos.doMove(entry.move);
-            auto [move, score] = nextMoveScore(entry.pos);
-            entry.move = move;
-            entry.score = score;
+            readMoveScore();
             entry.ply += 1;
             entry.result = -entry.result;
             return entry;
@@ -348,17 +343,21 @@ namespace binpack
             return m_numReadPlies < numPlies;
         }
 
-        [[nodiscard]] std::pair<chess::Move, std::int16_t> nextMoveScore(const chess::Position& pos)
+        // Decodes straight into entry. Returning the move by value goes through
+        // a stack slot that defeats store forwarding on every ply.
+        void readMoveScore()
         {
-            chess::Move move;
-            std::int16_t score;
+            const chess::Position& pos = entry.pos;
+            chess::Move& move = entry.move;
 
             const chess::Color sideToMove = pos.sideToMove();
             const chess::Bitboard ourPieces = pos.piecesBB(sideToMove);
             const chess::Bitboard theirPieces = pos.piecesBB(!sideToMove);
             const chess::Bitboard occupied = ourPieces | theirPieces;
 
-            const auto pieceId = extractBitsLE8(usedBitsSafe(ourPieces.count()));
+            std::uint64_t bits = peekBits();
+
+            const auto pieceId = extractBitsLE8(bits, usedBitsSafe(ourPieces.count()));
             const auto from = chess::Square(chess::nthSetBitIndex(ourPieces.bits(), pieceId));
 
             const auto pt = pos.pieceAt(from).type();
@@ -367,8 +366,8 @@ namespace binpack
             case chess::PieceType::Pawn:
             {
                 const chess::Rank promotionRank = pos.sideToMove() == chess::Color::White ? chess::rank7 : chess::rank2;
-                const chess::Rank startRank = pos.sideToMove() == chess::Color::White ? chess::rank2 : chess::rank7;
-                const auto forward = sideToMove == chess::Color::White ? chess::FlatSquareOffset(0, 1) : chess::FlatSquareOffset(0, -1);
+                const chess::Rank thirdRank = pos.sideToMove() == chess::Color::White ? chess::rank3 : chess::rank6;
+                const int forward = sideToMove == chess::Color::White ? 8 : -8;
 
                 const chess::Square epSquare = pos.epSquare();
 
@@ -380,23 +379,16 @@ namespace binpack
 
                 chess::Bitboard destinations = chess::bb::pawnAttacks(chess::Bitboard::square(from), sideToMove) & attackTargets;
 
-                const chess::Square sqForward = from + forward;
-                if (!occupied.isSet(sqForward))
-                {
-                    destinations |= sqForward;
-                    if (
-                        from.rank() == startRank
-                        && !occupied.isSet(sqForward + forward)
-                        )
-                    {
-                        destinations |= sqForward + forward;
-                    }
-                }
+                // whether a push is blocked is hard to predict, so mask instead
+                const std::uint64_t empty = ~occupied.bits();
+                const std::uint64_t push = std::rotl(chess::Bitboard::square(from).bits(), forward) & empty;
+                const std::uint64_t doublePush = std::rotl(push & chess::Bitboard::rank(thirdRank).bits(), forward) & empty;
+                destinations |= chess::Bitboard::fromBits(push | doublePush);
 
                 const auto destinationsCount = destinations.count();
                 if (from.rank() == promotionRank)
                 {
-                    const auto moveId = extractBitsLE8(usedBitsSafe(destinationsCount * 4ull));
+                    const auto moveId = extractBitsLE8(bits, usedBitsSafe(destinationsCount * 4ull));
                     const chess::Piece promotedPiece = chess::Piece(
                         chess::fromOrdinal<chess::PieceType>(ordinal(chess::PieceType::Knight) + (moveId % 4ull)),
                         sideToMove
@@ -408,7 +400,7 @@ namespace binpack
                 }
                 else
                 {
-                    auto moveId = extractBitsLE8(usedBitsSafe(destinationsCount));
+                    auto moveId = extractBitsLE8(bits, usedBitsSafe(destinationsCount));
                     const auto to = chess::Square(chess::nthSetBitIndex(destinations.bits(), moveId));
                     if (to == epSquare)
                     {
@@ -435,7 +427,7 @@ namespace binpack
                 const std::size_t attacksSize = attacks.count();
                 const std::size_t numCastlings = chess::intrin::popcount(ordinal(castlingRights & ourCastlingRightsMask));
 
-                const auto moveId = extractBitsLE8(usedBitsSafe(attacksSize + numCastlings));
+                const auto moveId = extractBitsLE8(bits, usedBitsSafe(attacksSize + numCastlings));
 
                 if (moveId >= attacksSize)
                 {
@@ -461,19 +453,17 @@ namespace binpack
             default:
             {
                 const chess::Bitboard attacks = chess::bb::attacks(pt, from, occupied) & ~ourPieces;
-                const auto moveId = extractBitsLE8(usedBitsSafe(attacks.count()));
+                const auto moveId = extractBitsLE8(bits, usedBitsSafe(attacks.count()));
                 auto to = chess::Square(chess::nthSetBitIndex(attacks.bits(), moveId));
                 move = chess::Move::normal(from, to);
                 break;
             }
             }
 
-            score = m_lastScore + unsignedToSigned(extractVle16(scoreVleBlockSize));
-            m_lastScore = -score;
+            entry.score = m_lastScore + unsignedToSigned(extractVle16(bits));
+            m_lastScore = -entry.score;
 
             ++m_numReadPlies;
-
-            return {move, score};
         }
 
         [[nodiscard]] std::size_t numReadBytes()
