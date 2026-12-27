@@ -1,7 +1,7 @@
 """Put feature IDs back into padded rows on the GPU."""
 
 import torch
-import triton
+import triton.experimental.gluon  # Lazy import can deadlock prefetch threads.
 import triton.language as tl
 
 
