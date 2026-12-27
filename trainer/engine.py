@@ -137,6 +137,7 @@ class SimpleTrainer:
         self.should_stop: bool = False
 
         self.current_epoch: int = 0
+        self.next_epoch: int = 0
         self.global_step: int = 0
         self.num_training_batches: int | None = None
         self.num_val_batches: int | None = None
@@ -244,6 +245,7 @@ class SimpleTrainer:
         unwrapped = _unwrap_module(self.model)
         checkpoint = {
             "epoch": self.current_epoch,
+            "next_epoch": self.next_epoch,
             "global_step": self.global_step,
             "state_dict": unwrapped.state_dict(),
             "lr_schedulers": [sch.state_dict() for sch in self._schedulers],
@@ -280,6 +282,8 @@ class SimpleTrainer:
         unwrapped = _unwrap_module(self.model)
         unwrapped.load_state_dict(checkpoint["state_dict"])
         self.current_epoch = checkpoint.get("epoch", 0)
+        # Older checkpoints lack this; assume they were saved at epoch end.
+        self.next_epoch = checkpoint.get("next_epoch", self.current_epoch + 1)
         self.global_step = checkpoint.get("global_step", 0)
 
         # Restore scheduler states if they were saved.
@@ -305,7 +309,7 @@ class SimpleTrainer:
         self._call_callbacks("on_fit_start", self)
         self._call_callbacks("on_train_start", self)
 
-        for epoch in range(self.current_epoch, self.max_epochs):
+        for epoch in range(self.next_epoch, self.max_epochs):
             self.current_epoch = epoch
             self._train_epoch(train_loader)
 
@@ -322,6 +326,12 @@ class SimpleTrainer:
         self._call_callbacks("on_fit_end", self)
 
     def _train_epoch(self, train_loader):
+        # Step epoch-interval schedulers (e.g. StepLR) once per epoch.
+        # Epoch-end checkpoints are one step behind, so this also covers resuming.
+        for sch in self._schedulers:
+            if not is_one_cycle(sch) and sch.last_epoch < self.current_epoch:
+                sch.step()
+
         self.model.train()
 
         if hasattr(self.model, "on_train_epoch_start"):
@@ -385,6 +395,8 @@ class SimpleTrainer:
 
             self._call_callbacks("on_train_batch_end", self, batch, batch_idx, outputs)
 
+        self.next_epoch = self.current_epoch + 1
+
         # Compute and log epoch-level training loss before the model resets it.
         train_loss_epoch = self.model.loss_metrics["train_loss_epoch"].compute().item()
         self.callback_metrics["train_loss_epoch"] = train_loss_epoch
@@ -396,11 +408,6 @@ class SimpleTrainer:
         if hasattr(self.model, "on_train_epoch_end"):
             self.model.on_train_epoch_end()
         self._call_callbacks("on_train_epoch_end", self)
-
-        # Step epoch-interval schedulers (e.g. StepLR) once per epoch.
-        for sch in self._schedulers:
-            if not is_one_cycle(sch):
-                sch.step()
 
     # ------------------------------------------------------------------
     # Validation loop
