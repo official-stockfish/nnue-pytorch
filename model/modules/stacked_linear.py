@@ -14,7 +14,7 @@ except (ImportError, OSError, RuntimeError):
         return False
 
     def grouped_l1_preferred(count) -> bool:
-        return False
+        return count >= 32
 
 
 class StackedLinear(nn.Module):
