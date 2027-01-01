@@ -7,8 +7,11 @@ import torch.nn.functional as F
 from model.modules import padded_grouped_linear as padded
 from model.modules.stacked_linear import StackedLinear
 
+DEVICE = "mps" if torch.backends.mps.is_available() else "cuda"
+
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is None, reason="ROCm required"
+    DEVICE == "cuda" and (not torch.cuda.is_available() or torch.version.hip is None),
+    reason="ROCm or MPS required",
 )
 
 
@@ -23,13 +26,13 @@ def _dense(x, weight, bias, indices, count):
 @pytest.mark.parametrize("concentrated", [False, True])
 def test_padded_matches_dense(width, outputs, batch, count, concentrated):
     torch.manual_seed(0)
-    x = torch.randn(batch, width, device="cuda", requires_grad=True)
-    weight = torch.randn(count * outputs, width, device="cuda", requires_grad=True)
-    bias = torch.randn(count * outputs, device="cuda", requires_grad=True)
-    indices = torch.randint(0, count, (batch, 1), device="cuda", dtype=torch.int32)
+    x = torch.randn(batch, width, device=DEVICE, requires_grad=True)
+    weight = torch.randn(count * outputs, width, device=DEVICE, requires_grad=True)
+    bias = torch.randn(count * outputs, device=DEVICE, requires_grad=True)
+    indices = torch.randint(0, count, (batch, 1), device=DEVICE, dtype=torch.int32)
     if concentrated:
         indices.fill_(count - 1)
-    upstream = torch.randn(batch, outputs, device="cuda")
+    upstream = torch.randn(batch, outputs, device=DEVICE)
 
     results = []
     for f in (_dense, padded.padded_grouped_linear):
@@ -43,7 +46,7 @@ def test_padded_matches_dense(width, outputs, batch, count, concentrated):
 def test_dispatch(count, used, monkeypatch):
     kernel = Mock(wraps=padded.padded_grouped_linear)
     monkeypatch.setattr(padded, "padded_grouped_linear", kernel)
-    layer = StackedLinear(64, 32, count).cuda()
-    indices = torch.zeros(4, 1, device="cuda", dtype=torch.int32)
-    layer(torch.randn(4, 64, device="cuda"), indices)
+    layer = StackedLinear(64, 32, count).to(DEVICE)
+    indices = torch.zeros(4, 1, device=DEVICE, dtype=torch.int32)
+    layer(torch.randn(4, 64, device=DEVICE), indices)
     assert kernel.called == used

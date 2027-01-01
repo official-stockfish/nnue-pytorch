@@ -1,4 +1,4 @@
-"""Selected-stack linear layer for ROCm, where the Triton kernels of grouped_linear.py do not run.
+"""Selected-stack linear layer for ROCm and MPS, where grouped_linear.py (Triton) does not run.
 
 Rows are sorted by stack and packed into chunks of CHUNK rows that share a stack, so one batched
 matmul evaluates only the selected stack of every row: O(batch * K * N) instead of
@@ -12,8 +12,7 @@ CHUNK = 128
 
 def applicable(x, weight, bias) -> bool:
     return (
-        torch.version.hip is not None
-        and x.is_cuda
+        (x.is_mps or (torch.version.hip is not None and x.is_cuda))
         and x.ndim == 2
         and x.shape[0] > 0
         and x.dtype == weight.dtype == bias.dtype == torch.float32
