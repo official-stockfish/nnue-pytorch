@@ -47,43 +47,30 @@ class NNUEModel(nn.Module):
         """
         if include_input:
             self.input.clip_weights(self.quantization)
+        self._clip_dense_weights()
 
+    def _clip_dense_weights(self) -> None:
         for group in self.weight_clipping:
             for p in group["params"]:
-                if "min_weight" in group or "max_weight" in group:
-                    p_data_fp32 = p.data
-                    min_weight = group["min_weight"]
-                    max_weight = group["max_weight"]
-                    if "virtual_params" in group:
-                        virtual_params = group["virtual_params"]
-                        xs = p_data_fp32.shape[0] // virtual_params.shape[0]
-                        ys = p_data_fp32.shape[1] // virtual_params.shape[1]
-                        expanded_virtual_layer = virtual_params.repeat(xs, ys)
-                        if min_weight is not None:
-                            min_weight = (
-                                p_data_fp32.new_full(p_data_fp32.shape, min_weight)
-                                - expanded_virtual_layer
-                            )
-                        if max_weight is not None:
-                            max_weight = (
-                                p_data_fp32.new_full(p_data_fp32.shape, max_weight)
-                                - expanded_virtual_layer
-                            )
-                    if "stacked_layer" in group:
-                        ge = group["stacked_layer"].group_expansion()
-                        if ge is not None:
-                            gw = ge[0].detach()
-                            if not torch.is_tensor(min_weight):
-                                min_weight = p_data_fp32.new_full(
-                                    p_data_fp32.shape, min_weight
-                                )
-                            if not torch.is_tensor(max_weight):
-                                max_weight = p_data_fp32.new_full(
-                                    p_data_fp32.shape, max_weight
-                                )
-                            min_weight = min_weight - gw
-                            max_weight = max_weight - gw
-                    p_data_fp32.clamp_(min_weight, max_weight)
+                min_weight = group["min_weight"]
+                max_weight = group["max_weight"]
+                if "virtual_params" in group:
+                    virtual_params = group["virtual_params"]
+                    xs = p.shape[0] // virtual_params.shape[0]
+                    ys = p.shape[1] // virtual_params.shape[1]
+                    expanded_virtual_layer = virtual_params.repeat(xs, ys)
+                    min_weight = min_weight - expanded_virtual_layer
+                    max_weight = max_weight - expanded_virtual_layer
+                if "stacked_layer" in group:
+                    ge = group["stacked_layer"].group_expansion()
+                    if ge is not None:
+                        min_weight = min_weight - ge[0]
+                        max_weight = max_weight - ge[0]
+                p.clamp_(min_weight, max_weight)
+
+    def enable_compiled_clipping(self) -> None:
+        """Fuse the per-step clipping: eager, it is ~45 kernel launches."""
+        self._clip_dense_weights = torch.compile(self._clip_dense_weights)
 
     @torch.no_grad()
     def zero_virtual_weights(self) -> None:

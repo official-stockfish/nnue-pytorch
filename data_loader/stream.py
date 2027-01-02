@@ -94,6 +94,7 @@ def create_sparse_batch_stream(
     hll_config: DataloaderHllConfig | None = None,
     io_config: DataloaderIOConfig | None = None,
     ls_keys: str = DEFAULT_LS_KEYS,
+    raw_positions: bool = False,
 ) -> ctypes.c_void_p:
     if ddp_config is None:
         rank, world_size = _get_ddp_rank_and_world_size()
@@ -115,6 +116,7 @@ def create_sparse_batch_stream(
         CDataloaderDDPConfig(ddp_config),
         CDataloaderHllConfig(hll_config),
         CDataloaderIOConfig(io_config),
+        raw_positions,
     )
     if not handle:
         raise RuntimeError("data loader stream creation failed — stale .so?")
@@ -132,6 +134,7 @@ def get_sparse_batch_from_fens(
     plies,
     results,
     ls_keys: str = DEFAULT_LS_KEYS,
+    raw_positions: bool = False,
 ) -> SparseBatchPtr:
     assert len(fens) == len(scores) == len(plies) == len(results)
 
@@ -146,6 +149,7 @@ def get_sparse_batch_from_fens(
         to_c_int_array(scores),
         to_c_int_array(plies),
         to_c_int_array(results),
+        raw_positions,
     )
 
 

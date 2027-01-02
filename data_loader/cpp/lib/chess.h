@@ -4024,6 +4024,23 @@ namespace chess
             return equal;
         }
 
+        // Bit-planes over the squares: black pieces, then the three bits of piece type + 1.
+        [[nodiscard]] std::array<std::uint64_t, 4> piecePlanes() const
+        {
+            const auto bits = [this](PieceType pt) {
+                return (m_pieceBB[Piece(pt, Color::White)] | m_pieceBB[Piece(pt, Color::Black)]).bits();
+            };
+            const std::uint64_t bishops = bits(PieceType::Bishop);
+            const std::uint64_t queens = bits(PieceType::Queen);
+            const std::uint64_t kings = bits(PieceType::King);
+            return {
+                m_piecesByColorBB[Color::Black].bits(),
+                bits(PieceType::Pawn) | bishops | queens,
+                bits(PieceType::Knight) | bishops | kings,
+                bits(PieceType::Rook) | queens | kings
+            };
+        }
+
         constexpr void place(Piece piece, Square sq)
         {
             assert(sq.isOk());

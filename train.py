@@ -355,6 +355,7 @@ def main():
         # The loss itself is a long eager pointwise chain outside the model;
         # compiling it fuses those kernels.
         nnue.enable_compiled_loss()
+        nnue.model.enable_compiled_clipping()
 
     if accelerator == "cuda":
         device = torch.device(f"cuda:{local_rank}")

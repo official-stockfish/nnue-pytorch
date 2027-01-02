@@ -8,6 +8,8 @@ import torch
 
 from data_loader import _transport, stream
 from data_loader.config import DataloaderSkipConfig
+from data_loader.dataset import FenBatchProvider
+from model.cupy_utils import HAS_CUPY
 
 _SMALL_BINPACK = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".pgo", "small.binpack"
@@ -133,6 +135,45 @@ def test_device_batch_matches_host_batch(batch_size: int) -> None:
     for got, want in zip(actual, expected):
         assert got.is_cuda
         torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
+
+
+@_CUDA_TRANSPORT
+@pytest.mark.skipif(not HAS_CUPY, reason="CuPy required")
+@pytest.mark.parametrize(
+    "feature_set",
+    ["Full_Threats+PP_3Wide+K32H3", "K32H3+Full_Threats", "PP_3Wide"],
+)
+def test_gpu_features_match_host_features(feature_set: str) -> None:
+    """Raw positions expand on the GPU to the features the host extracts, in any order."""
+    fens = _FENS + [
+        "QQQQQQQQ/8/8/k7/8/8/8/K7 w - - 0 1",
+        "knnnnnnn/pppppppp/n7/8/8/N7/PPPPPPPP/KNNNNNNN w - - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+        "q2k2q1/2nqn2b/1n1P1n1b/2rnr2Q/1NQ1QN1Q/3Q3B/2RQR2B/Q2K2Q1 b - - 0 1",
+    ]
+    if os.path.exists(_SMALL_BINPACK):
+        fens += next(FenBatchProvider(_SMALL_BINPACK, True, 1, 20000))
+    zeros = [0] * len(fens)
+    tensors = []
+    for raw in (False, True):
+        batch = stream.get_sparse_batch_from_fens(
+            feature_set, fens, zeros, zeros, zeros, raw_positions=raw
+        )
+        try:
+            assert batch.contents.raw_positions == raw
+            tensors.append(
+                batch.contents.get_tensors(
+                    "cuda", use_pinned_memory=True, feature_set=feature_set
+                )
+            )
+        finally:
+            stream.destroy_sparse_batch(batch)
+    for i, (want, got) in enumerate(zip(*tensors)):
+        if i in (2, 3):  # White and black rows.
+            # Active IDs first in every row, -1 padding after.
+            assert torch.all((got >= 0).int().diff(dim=1) <= 0)
+            want, got = want.sort(dim=1).values, got.sort(dim=1).values
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

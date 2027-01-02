@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import torch
 
 from . import stream
+from ._transport import raw_positions_available
 from .config import (
     DEFAULT_LS_KEYS,
     DataloaderDDPConfig,
@@ -119,6 +120,9 @@ class SparseBatchProvider:
                     self.hll_config,
                     self.io_config,
                     ls_keys=self.ls_keys,
+                    raw_positions=raw_positions_available(
+                        self.feature_set, self.device, self.use_pinned_memory
+                    ),
                 )
             return self._stream
 
@@ -137,7 +141,9 @@ class SparseBatchProvider:
         try:
             # Copies everything off the native batch before it is freed.
             return v.contents.get_tensors(
-                self.device, use_pinned_memory=self.use_pinned_memory
+                self.device,
+                use_pinned_memory=self.use_pinned_memory,
+                feature_set=self.feature_set,
             )
         finally:
             stream.destroy_sparse_batch(v)
