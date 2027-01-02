@@ -74,6 +74,7 @@ struct SparseBatch final {
     SparseBatch(const IFeatureExtractor&                              feature_set,
                 const LayerStackKeys&                                 ls_keys,
                 const std::vector<struct binpack::TrainingDataEntry>& entries,
+                bool                                                  raw_positions,
                 std::shared_ptr<SparseBatchBufferPool>                buffer_pool = nullptr);
     ~SparseBatch();
 
@@ -90,8 +91,11 @@ struct SparseBatch final {
     int    num_active_black_features;
     int    max_active_features;
     // White offsets [size + 1], black offsets [size + 1], white IDs, black IDs,
-    // layer-stack indices [size].
+    // layer-stack indices [size]. With raw_positions, for feature extraction on
+    // the GPU: Board::piecePlanes() [8 * size], layer-stack indices [size]; the
+    // active feature counts are 0.
     int* packed;
+    bool raw_positions;
 
 #ifdef NNUE_LOADER_STATISTICS
     std::vector<struct binpack::TrainingDataEntry> entries_copy;
@@ -166,13 +170,17 @@ struct FeaturedBatchStream final: Stream<SparseBatch> {
     // 42 batches/s with 1/4 of the workers as builders vs 28 with 1/2), so
     // the default ratio scales down with the batch size: 1/2 at B <= 65536
     // down to 1/4 at B >= 131072.
-    static double worker_thread_ratio(int batch_size) {
+    // Raw positions take little building: one builder serves ~26 decode workers.
+    static double worker_thread_ratio(int batch_size, bool raw_positions) {
+        if (raw_positions)
+            return 1.0 / 12;
         const double t = std::min(std::max(std::log2(double(batch_size)) - 16.0, 0.0), 1.0);
         return 0.5 - 0.25 * t;
     }
 
     FeaturedBatchStream(std::shared_ptr<IFeatureExtractor>                            feature_set,
                         LayerStackKeys                                                ls_keys,
+                        bool                                                          raw_positions,
                         int                                                           concurrency,
                         const std::vector<std::string>&                               filenames,
                         int                                                           batch_size,
@@ -189,6 +197,7 @@ struct FeaturedBatchStream final: Stream<SparseBatch> {
    private:
     std::shared_ptr<IFeatureExtractor> m_feature_set;
     LayerStackKeys                     m_ls_keys;
+    bool                               m_raw_positions;
     int                                m_batch_size;
     int                                m_concurrency;
     std::deque<SparseBatch*>           m_batches;
@@ -199,14 +208,14 @@ struct FeaturedBatchStream final: Stream<SparseBatch> {
     std::atomic_int                    m_num_workers;
     // Finished batches queued for the consumer. Decoupled from the worker
     // count: every queued batch costs batch_size*max_active_features*4
-    // bytes (~300 MiB at production settings), so a large worker count must
-    // not translate into a large queue.
+    // bytes (~300 MiB at production settings; ~6 MiB as raw positions), so a
+    // large worker count must not translate into a large queue.
     int                                    m_batch_queue_capacity;
     std::shared_ptr<SparseBatchBufferPool> m_buffer_pool;
     std::vector<std::thread>               m_workers;
 
-    static int calculate_num_reader_threads(int concurrency, int batch_size);
-    static int calculate_num_worker_threads(int concurrency, int batch_size);
+    static int calculate_num_reader_threads(int concurrency, int batch_size, bool raw_positions);
+    static int calculate_num_worker_threads(int concurrency, int batch_size, bool raw_positions);
 };
 
 struct Fen final {

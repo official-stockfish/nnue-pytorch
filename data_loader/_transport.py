@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from . import _cuda_features
+
 if TYPE_CHECKING:
     from _ctypes import CArgObject
 
@@ -53,17 +55,46 @@ def compact_transport_available(
     )
 
 
+def raw_positions_available(
+    feature_set: str, device: str | torch.device, use_pinned_memory: bool
+) -> bool:
+    """Whether batches for this device can cross as raw positions, with their features extracted
+    there."""
+    return (
+        use_pinned_memory
+        and torch.device(device).type == "cuda"
+        and torch.version.hip is None
+        and _cuda_features.supports(feature_set)
+    )
+
+
 def move_indices(
     batch: SparseBatch,
     device: str | torch.device,
     use_pinned_memory: bool,
     *,
     unpack: Callable[[CArgObject, int], None],
+    feature_set: str | None = None,
 ) -> torch.Tensor:
     """White rows, black rows (padded with -1) and layer-stack indices, as one int32 block on
     ``device``. With the compact transport only the packed IDs cross and a kernel unpacks them;
-    otherwise ``unpack`` does it on the host."""
+    otherwise ``unpack`` does it on the host. Batches with raw_positions need ``feature_set``, the
+    features to extract on ``device``."""
     size, max_active = batch.size, batch.max_active_features
+    if batch.raw_positions:
+        if feature_set is None or not raw_positions_available(
+            feature_set, device, use_pinned_memory
+        ):
+            raise ValueError(
+                f"cannot extract the features {feature_set} of raw positions on {device}"
+            )
+        raw = torch.from_numpy(np.ctypeslib.as_array(batch.packed, shape=(9 * size,)))
+        return _cuda_features.expand_positions(
+            feature_set,
+            copy_to_device(raw, device, use_pinned_memory=True),
+            size,
+            max_active,
+        )
     num_white = batch.num_active_white_features
     num_black = batch.num_active_black_features
     if compact_transport_available(device, use_pinned_memory):

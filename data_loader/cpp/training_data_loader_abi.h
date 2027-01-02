@@ -13,17 +13,20 @@ struct FenBatchStream;
 struct SparseBatchStream;
 
 // batches
+// raw_positions: batches carry the positions for feature extraction on the GPU, no feature IDs
+// (see SparseBatch::packed).
 NNUE_API SparseBatch* NNUE_CDECL get_sparse_batch_from_fens(const char*        feature_set_c,
                                                             const char*        ls_keys_c,
                                                             int                num_fens,
                                                             const char* const* fens,
                                                             int*               scores,
                                                             int*               plies,
-                                                            int*               results);
+                                                            int*               results,
+                                                            bool               raw_positions);
 
 NNUE_API void NNUE_CDECL destroy_sparse_batch(SparseBatch* e);
 // Writes white rows, black rows (size * max_active_features each) and the layer-stack indices into
-// `dense`, which the caller has filled with -1.
+// `dense`, which the caller has filled with -1. Not for raw_positions batches.
 NNUE_API void NNUE_CDECL unpack_sparse_batch(const SparseBatch* batch, int* dense);
 NNUE_API void NNUE_CDECL destroy_fen_batch(FenBatch* e);
 
@@ -63,7 +66,8 @@ NNUE_API SparseBatchStream* NNUE_CDECL create_sparse_batch_stream(const char*   
                                                                   DataloaderSkipConfig config,
                                                                   DataloaderDDPConfig  ddp_config,
                                                                   DataloaderHllConfig  hll_config,
-                                                                  DataloaderIOConfig   io_config);
+                                                                  DataloaderIOConfig   io_config,
+                                                                  bool raw_positions = false);
 
 NNUE_API void NNUE_CDECL         destroy_sparse_batch_stream(SparseBatchStream* stream);
 NNUE_API SparseBatch* NNUE_CDECL fetch_next_sparse_batch(SparseBatchStream* stream);

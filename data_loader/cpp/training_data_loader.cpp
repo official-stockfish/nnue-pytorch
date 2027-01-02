@@ -549,14 +549,19 @@ void SparseBatchBufferPool::release(Buffers buffers, std::size_t floats, std::si
 
 // The packed layout with every row at max_active_features: the counts are
 // only known once the batch is built.
-static std::size_t packed_capacity(std::size_t size, std::size_t max_active) {
+static std::size_t
+packed_capacity(std::size_t size, std::size_t max_active, bool raw_positions) {
+    if (raw_positions)
+        return 9 * size;
     return 3 * size + 2 + 2 * size * max_active;
 }
 
 SparseBatch::SparseBatch(const IFeatureExtractor&               fs,
                          const LayerStackKeys&                  ls_keys,
                          const std::vector<TrainingDataEntry>&  entries,
+                         bool                                   raw_positions_,
                          std::shared_ptr<SparseBatchBufferPool> buffer_pool) :
+    raw_positions(raw_positions_),
 #ifdef NNUE_LOADER_STATISTICS
     entries_copy(entries),
 #endif
@@ -567,7 +572,7 @@ SparseBatch::SparseBatch(const IFeatureExtractor&               fs,
     num_active_white_features = 0;
     num_active_black_features = 0;
     const std::size_t floats  = std::size_t(size) * 3;
-    const std::size_t ints    = packed_capacity(size, max_active_features);
+    const std::size_t ints    = packed_capacity(size, max_active_features, raw_positions);
 
     if (m_buffer_pool)
     {
@@ -584,6 +589,20 @@ SparseBatch::SparseBatch(const IFeatureExtractor&               fs,
     outcome  = m_float_block + size;
     score    = m_float_block + 2 * size;
     packed   = m_int_block;
+
+    if (raw_positions)
+    {
+        int* const stacks = packed + 8 * std::size_t(size);
+        for (int i = 0; i < size; ++i)
+        {
+            const TrainingDataEntry&           e      = entries[i];
+            const std::array<std::uint64_t, 4> planes = e.pos.piecePlanes();
+            std::memcpy(packed + 8 * std::size_t(i), planes.data(), sizeof(planes));
+            fill_targets(i, e);
+            stacks[i] = ls_keys.index(e.pos);
+        }
+        return;
+    }
 
     // Black IDs and layer-stack indices are parked in the tail of the buffer
     // and moved behind the white IDs once the white count is known.
@@ -617,7 +636,7 @@ SparseBatch::~SparseBatch() {
     {
         m_buffer_pool->release(
           {std::unique_ptr<float[]>(m_float_block), std::unique_ptr<int[]>(m_int_block)},
-          std::size_t(size) * 3, packed_capacity(size, max_active_features));
+          std::size_t(size) * 3, packed_capacity(size, max_active_features, raw_positions));
     }
     else
     {
@@ -651,14 +670,19 @@ void SparseBatch::unpack_into_padding(int* dense) const {
     std::copy(stacks, stacks + size, dense + 2 * row_ints);
 }
 
-int FeaturedBatchStream::calculate_num_reader_threads(int concurrency, int batch_size) {
-    if (worker_thread_ratio(batch_size) >= 1)
+int FeaturedBatchStream::calculate_num_reader_threads(int  concurrency,
+                                                      int  batch_size,
+                                                      bool raw_positions) {
+    if (worker_thread_ratio(batch_size, raw_positions) >= 1)
         return 1;
-    return std::max(1, concurrency - calculate_num_worker_threads(concurrency, batch_size));
+    return std::max(1, concurrency
+                         - calculate_num_worker_threads(concurrency, batch_size, raw_positions));
 }
 
-int FeaturedBatchStream::calculate_num_worker_threads(int concurrency, int batch_size) {
-    const double ratio = worker_thread_ratio(batch_size);
+int FeaturedBatchStream::calculate_num_worker_threads(int  concurrency,
+                                                      int  batch_size,
+                                                      bool raw_positions) {
+    const double ratio = worker_thread_ratio(batch_size, raw_positions);
     if (ratio <= 0)
         return 1;
     return std::max(1, static_cast<int>(std::floor(concurrency * ratio)));
@@ -667,6 +691,7 @@ int FeaturedBatchStream::calculate_num_worker_threads(int concurrency, int batch
 FeaturedBatchStream::FeaturedBatchStream(
   std::shared_ptr<IFeatureExtractor>            feature_set,
   LayerStackKeys                                ls_keys,
+  bool                                          raw_positions,
   int                                           concurrency,
   const std::vector<std::string>&               filenames,
   int                                           batch_size,
@@ -676,7 +701,7 @@ FeaturedBatchStream::FeaturedBatchStream(
   int                                           world_size,
   nnue::UniquePositionCounter*                  counter,
   DataloaderIOConfig                            io_config) :
-    BaseType(calculate_num_reader_threads(concurrency, batch_size),
+    BaseType(calculate_num_reader_threads(concurrency, batch_size, raw_positions),
              filenames,
              cyclic,
              skipPredicate,
@@ -684,20 +709,22 @@ FeaturedBatchStream::FeaturedBatchStream(
              rank,
              world_size,
              io_config,
-             calculate_num_worker_threads(concurrency, batch_size)),
+             calculate_num_worker_threads(concurrency, batch_size, raw_positions)),
     m_feature_set(std::move(feature_set)),
     m_ls_keys(std::move(ls_keys)),
+    m_raw_positions(raw_positions),
     m_batch_size(batch_size),
     m_concurrency(concurrency),
-    m_num_workers(calculate_num_worker_threads(concurrency, batch_size)),
-    m_batch_queue_capacity(calculate_num_worker_threads(concurrency, batch_size) + 4) {
+    m_num_workers(calculate_num_worker_threads(concurrency, batch_size, raw_positions)),
+    m_batch_queue_capacity(
+      calculate_num_worker_threads(concurrency, batch_size, raw_positions) + 4) {
 
     // At most one fetched batch, the finished deque, and one batch per builder
     // normally exist at a time. Recycle that working set without growing a
     // process-global cache or keeping buffers alive after the stream closes.
     m_buffer_pool = std::make_shared<SparseBatchBufferPool>(
       std::size_t(batch_size) * 3,
-      packed_capacity(batch_size, m_feature_set->max_active_features()),
+      packed_capacity(batch_size, m_feature_set->max_active_features(), raw_positions),
       std::size_t(m_batch_queue_capacity) + m_num_workers.load() + 1);
     m_stop_flag.store(false);
 
@@ -714,7 +741,8 @@ FeaturedBatchStream::FeaturedBatchStream(
                     break;
             }
 
-            auto batch = new SparseBatch(*m_feature_set, m_ls_keys, entries, m_buffer_pool);
+            auto batch = new SparseBatch(*m_feature_set, m_ls_keys, entries, m_raw_positions,
+                                         m_buffer_pool);
 
             {
                 std::unique_lock lock(m_batch_mutex);
@@ -731,7 +759,8 @@ FeaturedBatchStream::FeaturedBatchStream(
         m_batches_any.notify_one();
     };
 
-    const int num_worker_threads = calculate_num_worker_threads(concurrency, batch_size);
+    const int num_worker_threads =
+      calculate_num_worker_threads(concurrency, batch_size, raw_positions);
     for (int i = 0; i < num_worker_threads; ++i)
     {
         m_workers.emplace_back(worker);

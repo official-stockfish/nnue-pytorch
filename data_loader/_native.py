@@ -26,14 +26,17 @@ class SparseBatch(ctypes.Structure):
         ("num_active_black_features", ctypes.c_int),
         ("max_active_features", ctypes.c_int),
         # Feature IDs, packed: white offsets [size + 1], black offsets [size + 1], white IDs,
-        # black IDs, layer-stack indices [size].
+        # black IDs, layer-stack indices [size]. With raw_positions instead four uint64 bit-planes
+        # per position [8 * size], layer-stack indices [size]; the active feature counts are 0.
         ("packed", ctypes.POINTER(ctypes.c_int)),
+        ("raw_positions", ctypes.c_bool),
     ]
 
     def get_tensors(
         self,
         device: str | torch.device,
         use_pinned_memory: bool = False,
+        feature_set: str | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -43,6 +46,7 @@ class SparseBatch(ctypes.Structure):
         torch.Tensor,
         torch.Tensor,
     ]:
+        """The batch on ``device``. ``feature_set`` is needed for raw_positions batches only."""
         size = self.size
         max_active = self.max_active_features
 
@@ -52,7 +56,11 @@ class SparseBatch(ctypes.Structure):
         )
         float_block_gpu = copy_to_device(float_block_cpu, device, use_pinned_memory)
         int_block_gpu = move_indices(
-            self, device, use_pinned_memory, unpack=c_lib.unpack_sparse_batch
+            self,
+            device,
+            use_pinned_memory,
+            unpack=c_lib.unpack_sparse_batch,
+            feature_set=feature_set,
         )
 
         us = float_block_gpu[0:size].view(size, 1)
@@ -194,7 +202,8 @@ class CDataLoaderAPI:
         #     DataloaderSkipConfig config,
         #     DataloaderDDPConfig ddp_config,
         #     DataloaderHllConfig hll_config,
-        #     DataloaderIOConfig io_config
+        #     DataloaderIOConfig io_config,
+        #     bool raw_positions
         # )
         self.dll.create_sparse_batch_stream.restype = ctypes.c_void_p
         self.dll.create_sparse_batch_stream.argtypes = [
@@ -209,6 +218,7 @@ class CDataLoaderAPI:
             CDataloaderDDPConfig,
             CDataloaderHllConfig,
             CDataloaderIOConfig,
+            ctypes.c_bool,
         ]
 
         # EXPORT void CDECL destroy_sparse_batch_stream(Stream<SparseBatch>* stream)
@@ -225,7 +235,8 @@ class CDataLoaderAPI:
         #    const char* const* fens,
         #    int* scores,
         #    int* plies,
-        #    int* results
+        #    int* results,
+        #    bool raw_positions
         # )
         self.dll.get_sparse_batch_from_fens.restype = ctypes.POINTER(SparseBatch)
         self.dll.get_sparse_batch_from_fens.argtypes = [
@@ -236,6 +247,7 @@ class CDataLoaderAPI:
             ctypes.POINTER(ctypes.c_int),
             ctypes.POINTER(ctypes.c_int),
             ctypes.POINTER(ctypes.c_int),
+            ctypes.c_bool,
         ]
 
         # EXPORT bool CDECL count_layer_stacks(
